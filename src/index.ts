@@ -96,6 +96,13 @@ class OpenTargetsServer {
       },
     });
 
+    this.graphqlClient.interceptors.response.use(response => {
+      if (response.data.errors?.length) {
+        throw new Error(response.data.errors.map((e: { message: string }) => e.message).join(', '));
+      }
+      return response;
+    });
+
     this.setupResourceHandlers();
     this.setupToolHandlers();
 
@@ -132,7 +139,7 @@ class OpenTargetsServer {
           diseaseId: z.string().optional().describe('For get_target_disease_associations and get_disease_targets_summary: Disease EFO ID (e.g., EFO_0000305)'),
           minScore: z.number().min(0).max(1).optional().describe('For get_target_disease_associations and get_disease_targets_summary: Minimum association score (0-1)'),
           id: z.string().optional().describe('For get_target_details and get_disease_details: Target Ensembl gene ID or Disease EFO ID'),
-          size: z.number().min(1).max(500).optional().describe('Number of results to return (1-500, default: 25 for searches, 50 for disease targets summary)'),
+          size: z.number().int().min(1).max(500).optional().describe('Number of results to return (1-500, default: 25 for searches, 50 for disease targets summary)'),
           format: z.enum(['json', 'tsv']).optional().describe('Output format (default: json)'),
         }),
       },
@@ -193,8 +200,9 @@ class OpenTargetsServer {
 
     try {
       const query = `
-        query SearchTargets($queryString: String!) {
-          search(queryString: $queryString, entityNames: ["target"]) {
+        query SearchTargets($queryString: String!, $size: Int!) {
+          search(queryString: $queryString, page: {index: 0, size: $size}, entityNames: ["target"]) {
+            total
             hits {
               id
               name
@@ -208,11 +216,12 @@ class OpenTargetsServer {
       const response = await this.graphqlClient.post('', {
         query,
         variables: {
-          queryString: args.query
+          queryString: args.query,
+          size: args.size || 25
         }
       });
 
-      // Limit results on client side
+      if (!response.data.data?.search) throw new Error("Search unavailable");
       const hits = response.data.data?.search?.hits || [];
       const limitedHits = hits.slice(0, args.size || 25);
       const result = {
@@ -220,7 +229,8 @@ class OpenTargetsServer {
         data: {
           search: {
             hits: limitedHits,
-            total: hits.length
+            total: response.data.data.search.total,
+            returned: limitedHits.length
           }
         }
       };
@@ -261,8 +271,9 @@ class OpenTargetsServer {
 
     try {
       const query = `
-        query SearchDiseases($queryString: String!) {
-          search(queryString: $queryString, entityNames: ["disease"]) {
+        query SearchDiseases($queryString: String!, $size: Int!) {
+          search(queryString: $queryString, page: {index: 0, size: $size}, entityNames: ["disease"]) {
+            total
             hits {
               id
               name
@@ -276,11 +287,12 @@ class OpenTargetsServer {
       const response = await this.graphqlClient.post('', {
         query,
         variables: {
-          queryString: args.query
+          queryString: args.query,
+          size: args.size || 25
         }
       });
 
-      // Limit results on client side
+      if (!response.data.data?.search) throw new Error("Search unavailable");
       const hits = response.data.data?.search?.hits || [];
       const limitedHits = hits.slice(0, args.size || 25);
       const result = {
@@ -288,7 +300,8 @@ class OpenTargetsServer {
         data: {
           search: {
             hits: limitedHits,
-            total: hits.length
+            total: response.data.data.search.total,
+            returned: limitedHits.length
           }
         }
       };
@@ -690,7 +703,7 @@ class OpenTargetsServer {
           proteinIds { id source }
           dbXrefs { id source }
 
-          geneOntology { term { id name } aspect evidence geneProduct source }
+          geneOntology { term { id name: label } aspect evidence geneProduct source }
           pathways { pathway pathwayId topLevelTerm }
           subcellularLocations { location source termSL }
 
@@ -701,7 +714,7 @@ class OpenTargetsServer {
             cancerHallmarks { impact label pmid }
           }
 
-          chemicalProbes { id control drugId isHighQuality mechanismOfAction origin probeMinerScore probesDrugsScore scoreInCells scoreInOrganisms targetFromSourceId }
+          chemicalProbes { id control drugId isHighQuality mechanismOfAction origin probesDrugsScore scoreInCells scoreInOrganisms targetFromSourceId }
 
           safetyLiabilities {
             event eventId
@@ -715,10 +728,9 @@ class OpenTargetsServer {
           targetClass { id label level }
           geneticConstraint { constraintType exp obs score oe oeLower oeUpper }
 
-          expressions {
-            tissue { id label anatomicalSystems organs }
-            rna { value level unit }
-            protein { level cellType { name reliability } }
+          baselineExpression(page: {index: 0, size: 500}) {
+            count
+            rows { datatypeId tissueBiosampleFromSource median unit }
           }
 
           mousePhenotypes {
@@ -729,17 +741,11 @@ class OpenTargetsServer {
 
           depMapEssentiality { tissueId tissueName }
 
-          tep { name therapeuticArea uri description }
-
-          knownDrugs(size: 100) {
-            uniqueDrugs uniqueTargets uniqueDiseases count
+          drugAndClinicalCandidates {
+            count
             rows {
-              approvedSymbol approvedName prefName drugType drugId
-              mechanismOfAction targetClass diseaseId
-              disease { id name }
-              phase status
-              urls { name url }
-              references { ids source urls }
+              maxClinicalStage
+              drug { id name drugType }
             }
           }
 
@@ -760,6 +766,23 @@ class OpenTargetsServer {
           ensemblId: args.id
         }
       });
+      const target = response.data.data?.target;
+      if (!target) throw new Error('Target unavailable');
+
+      // Keep the fields consumed by clients of the previous knownDrugs query.
+      const phases: Record<string, number> = {
+        // Classify combined stages by the highest phase reached.
+        APPROVAL: 4, PHASE_4: 4, PHASE_3: 3, PHASE_2_3: 3, PHASE_2: 2,
+        PHASE_1_2: 2, PHASE_1: 1, EARLY_PHASE_1: 1, PHASE_0: 0,
+      };
+      const rows = target.drugAndClinicalCandidates?.rows;
+      if (Array.isArray(rows)) {
+        const drugs = rows.filter(row => row.drug).map(({ drug, maxClinicalStage }) => ({
+          drugId: drug.id, prefName: drug.name, drugType: drug.drugType,
+          phase: phases[maxClinicalStage] ?? null, maxClinicalStage,
+        }));
+        target.knownDrugs = { count: drugs.length, rows: drugs };
+      }
 
       return {
         content: [
