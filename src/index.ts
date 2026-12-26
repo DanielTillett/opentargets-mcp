@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { calls, callSignal } from './call-scope.js';
 import { createRequire } from 'node:module';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -101,6 +102,10 @@ class OpenTargetsServer {
         'Content-Type': 'application/json',
       },
     });
+    this.graphqlClient.interceptors.request.use((config) => {
+      config.signal = callSignal(config.signal as AbortSignal | undefined);
+      return config;
+    });
 
     this.graphqlClient.interceptors.response.use(response => {
       if (response.data.errors?.length) {
@@ -152,7 +157,7 @@ class OpenTargetsServer {
           format: z.enum(['json', 'tsv']).optional().describe('Output format (default: json)'),
         }),
       },
-      async (args) => {
+      async (args, extra) => calls.run(extra.signal, async () => {
         const method = args.method;
         if (!method || !isValidMethod(method)) {
           return {
@@ -190,7 +195,7 @@ class OpenTargetsServer {
               isError: true,
             };
         }
-      }
+      })
     );
   }
 
