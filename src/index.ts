@@ -4,6 +4,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import axios, { AxiosInstance } from 'axios';
 
+// Bound the extra work when applying a score filter locally.
+const MAX_EXTRA_PAGES = 5;
+
 // Type definitions
 type OpenTargetsMethod =
   | 'search_targets'
@@ -31,7 +34,7 @@ const isValidTargetSearchArgs = (args: any): args is { query: string; size?: num
     args !== null &&
     typeof args.query === 'string' &&
     args.query.length > 0 &&
-    (args.size === undefined || (typeof args.size === 'number' && args.size > 0 && args.size <= 50000)) &&
+    (args.size === undefined || (Number.isInteger(args.size) && args.size > 0 && args.size <= 50000)) &&
     (args.format === undefined || ['json', 'tsv'].includes(args.format))
   );
 };
@@ -42,7 +45,7 @@ const isValidDiseaseSearchArgs = (args: any): args is { query: string; size?: nu
     args !== null &&
     typeof args.query === 'string' &&
     args.query.length > 0 &&
-    (args.size === undefined || (typeof args.size === 'number' && args.size > 0 && args.size <= 50000)) &&
+    (args.size === undefined || (Number.isInteger(args.size) && args.size > 0 && args.size <= 50000)) &&
     (args.format === undefined || ['json', 'tsv'].includes(args.format))
   );
 };
@@ -54,7 +57,7 @@ const isValidAssociationArgs = (args: any): args is { targetId?: string; disease
     (args.targetId === undefined || typeof args.targetId === 'string') &&
     (args.diseaseId === undefined || typeof args.diseaseId === 'string') &&
     (args.minScore === undefined || (typeof args.minScore === 'number' && args.minScore >= 0 && args.minScore <= 1)) &&
-    (args.size === undefined || (typeof args.size === 'number' && args.size > 0 && args.size <= 50000)) &&
+    (args.size === undefined || (Number.isInteger(args.size) && args.size > 0 && args.size <= 50000)) &&
     (args.targetId !== undefined || args.diseaseId !== undefined)
   );
 };
@@ -99,6 +102,9 @@ class OpenTargetsServer {
     this.graphqlClient.interceptors.response.use(response => {
       if (response.data.errors?.length) {
         throw new Error(response.data.errors.map((e: { message: string }) => e.message).join(', '));
+      }
+      if (!response.data?.data || typeof response.data.data !== 'object') {
+        throw new Error('Missing Open Targets data');
       }
       return response;
     });
@@ -221,7 +227,7 @@ class OpenTargetsServer {
         }
       });
 
-      if (!response.data.data?.search) throw new Error("Search unavailable");
+      if (!Array.isArray(response.data.data?.search?.hits)) throw new Error("Search unavailable");
       const hits = response.data.data?.search?.hits || [];
       const limitedHits = hits.slice(0, args.size || 25);
       const result = {
@@ -292,7 +298,7 @@ class OpenTargetsServer {
         }
       });
 
-      if (!response.data.data?.search) throw new Error("Search unavailable");
+      if (!Array.isArray(response.data.data?.search?.hits)) throw new Error("Search unavailable");
       const hits = response.data.data?.search?.hits || [];
       const limitedHits = hits.slice(0, args.size || 25);
       const result = {
@@ -369,6 +375,7 @@ class OpenTargetsServer {
         const pageSize = 100;
         let hasMore = true;
         let totalCount = 0;
+        let matched = 0;
         let targetId: string | undefined;
         let targetSymbol: string | undefined;
 
@@ -384,7 +391,11 @@ class OpenTargetsServer {
 
           const targetData = response.data.data?.target;
           const associations = targetData?.associatedDiseases;
-          const rows = associations?.rows || [];
+          if (!Array.isArray(associations?.rows) || !Number.isInteger(associations.count) ||
+              associations.count < 0 || (!associations.rows.length && associations.count > allRows.length)) {
+            throw new Error('Missing or incomplete Open Targets associations');
+          }
+          const rows = associations.rows;
 
           if (pageIndex === 0) {
             totalCount = associations?.count || 0;
@@ -395,7 +406,9 @@ class OpenTargetsServer {
           allRows = allRows.concat(rows);
           pageIndex += 1;
 
-          hasMore = rows.length === pageSize && allRows.length < totalCount && allRows.length < requestedSize;
+          matched += rows.filter((row: any) => !minScore || row.score >= minScore).length;
+          hasMore = pageIndex < Math.ceil(requestedSize / pageSize) + MAX_EXTRA_PAGES && rows.length === pageSize &&
+            allRows.length < totalCount && matched < requestedSize;
         }
 
         // Filter by minScore if provided
@@ -425,6 +438,8 @@ class OpenTargetsServer {
                   requested: requestedSize,
                   returned: limitedRows.length,
                   total: totalCount,
+                  scanned: allRows.length,
+                  partial: allRows.length < totalCount,
                   filtered: filteredRows.length
                 }
               }, null, 2),
@@ -459,6 +474,7 @@ class OpenTargetsServer {
         const pageSize = 100;
         let hasMore = true;
         let totalCount = 0;
+        let matched = 0;
         let diseaseId: string | undefined;
         let diseaseName: string | undefined;
 
@@ -474,7 +490,11 @@ class OpenTargetsServer {
 
           const diseaseData = response.data.data?.disease;
           const associations = diseaseData?.associatedTargets;
-          const rows = associations?.rows || [];
+          if (!Array.isArray(associations?.rows) || !Number.isInteger(associations.count) ||
+              associations.count < 0 || (!associations.rows.length && associations.count > allRows.length)) {
+            throw new Error('Missing or incomplete Open Targets associations');
+          }
+          const rows = associations.rows;
 
           if (pageIndex === 0) {
             totalCount = associations?.count || 0;
@@ -485,7 +505,9 @@ class OpenTargetsServer {
           allRows = allRows.concat(rows);
           pageIndex += 1;
 
-          hasMore = rows.length === pageSize && allRows.length < totalCount && allRows.length < requestedSize;
+          matched += rows.filter((row: any) => !minScore || row.score >= minScore).length;
+          hasMore = pageIndex < Math.ceil(requestedSize / pageSize) + MAX_EXTRA_PAGES && rows.length === pageSize &&
+            allRows.length < totalCount && matched < requestedSize;
         }
 
         // Filter by minScore if provided
@@ -515,6 +537,8 @@ class OpenTargetsServer {
                   requested: requestedSize,
                   returned: limitedRows.length,
                   total: totalCount,
+                  scanned: allRows.length,
+                  partial: allRows.length < totalCount,
                   filtered: filteredRows.length
                 }
               }, null, 2),
@@ -523,19 +547,9 @@ class OpenTargetsServer {
         };
       }
 
-      // If both provided, return the association between them
+      // The two single-entity queries cannot establish a specific pair.
       else {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify({
-                message: "Specific target-disease pair association lookup not yet implemented",
-                suggestion: "Use targetId OR diseaseId to get associations for that entity"
-              }, null, 2),
-            },
-          ],
-        };
+        throw new Error('Specify targetId or diseaseId, not both');
       }
     } catch (error) {
       return {
@@ -593,6 +607,7 @@ class OpenTargetsServer {
       const pageSize = 100; // Fetch in batches of 100
       let hasMore = true;
       let totalCount = 0;
+      let matched = 0;
       let diseaseName: string | undefined;
 
       while (hasMore) {
@@ -607,7 +622,11 @@ class OpenTargetsServer {
 
         const diseaseData = response.data.data?.disease;
         const associations = diseaseData?.associatedTargets;
-        const rows = associations?.rows || [];
+        if (!Array.isArray(associations?.rows) || !Number.isInteger(associations.count) ||
+            associations.count < 0 || (!associations.rows.length && associations.count > allRows.length)) {
+          throw new Error('Missing or incomplete Open Targets associations');
+        }
+        const rows = associations.rows;
 
         if (pageIndex === 0) {
           totalCount = associations?.count || 0;
@@ -618,7 +637,9 @@ class OpenTargetsServer {
         pageIndex += 1;
 
         // Stop if we've fetched all available data or reached requested size
-        hasMore = rows.length === pageSize && allRows.length < totalCount && allRows.length < requestedSize;
+        matched += rows.filter((row: any) => !minScore || row.score >= minScore).length;
+        hasMore = pageIndex < Math.ceil(requestedSize / pageSize) + MAX_EXTRA_PAGES && rows.length === pageSize &&
+          allRows.length < totalCount && matched < requestedSize;
       }
 
       // Filter by minScore if provided
@@ -644,6 +665,8 @@ class OpenTargetsServer {
           requested: requestedSize,
           returned: limitedRows.length,
           total: totalCount,
+          scanned: allRows.length,
+          partial: allRows.length < totalCount,
           filtered: filteredRows.length
         }
       };
@@ -827,6 +850,7 @@ class OpenTargetsServer {
           efoId: args.id
         }
       });
+      if (!response.data.data.disease?.id) throw new Error('Disease unavailable');
 
       return {
         content: [
