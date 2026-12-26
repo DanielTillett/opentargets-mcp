@@ -2,6 +2,7 @@ import axios from 'axios';
 
 axios.defaults.adapter = async config => {
   const { variables } = JSON.parse(config.data);
+  if (variables.efoId) return { config, data: { data: diseasePage(variables) } };
   if (variables.ensemblId === 'LONG') {
     const rows = Array.from({ length: 100 }, (_, i) => ({
       disease: { id: String(variables.offset * 100 + i) }, score: 0.1,
@@ -22,3 +23,19 @@ axios.defaults.adapter = async config => {
     id: 'TEST', associatedDiseases: { rows: [], count: 0 },
   } } : {} } };
 };
+
+function diseasePage({ efoId, offset }) {
+  if (efoId === 'MISSING') return {};
+  const entry = (id, score) => ({
+    target: { id, approvedSymbol: 'S' + id, approvedName: 'Name ' + id }, score,
+  });
+  const lowScores = Array.from({ length: 100 }, (_, i) => entry(String(offset * 100 + i), 0.1));
+  const pages = {
+    EMPTY: { count: 0, rows: [] },
+    LONG: { count: 12000, rows: lowScores },
+    PAGED: { count: 101, rows: offset === 0 ? lowScores : [entry('match', 0.9)] },
+    // The provider reports more rows than it returns on the second page.
+    CUT: { count: 150, rows: offset === 0 ? lowScores : [] },
+  };
+  return { disease: { id: efoId, name: 'Disease ' + efoId, associatedTargets: pages[efoId] } };
+}

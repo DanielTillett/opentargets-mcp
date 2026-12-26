@@ -1,8 +1,11 @@
 #!/usr/bin/env node
+import { createRequire } from 'node:module';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import axios, { AxiosInstance } from 'axios';
+
+const { version } = createRequire(import.meta.url)('../package.json');
 
 // Bound the extra work when applying a score filter locally.
 const MAX_EXTRA_PAGES = 5;
@@ -79,7 +82,7 @@ class OpenTargetsServer {
     this.server = new McpServer(
       {
         name: 'opentargets-server',
-        version: '0.1.0',
+        version,
       },
       {
         capabilities: {
@@ -94,7 +97,7 @@ class OpenTargetsServer {
       baseURL: 'https://api.platform.opentargets.org/api/v4/graphql',
       timeout: 30000,
       headers: {
-        'User-Agent': 'OpenTargets-MCP-Server/0.1.0',
+        'User-Agent': `OpenTargets-MCP-Server/${version}`,
         'Content-Type': 'application/json',
       },
     });
@@ -333,6 +336,69 @@ class OpenTargetsServer {
     }
   }
 
+  // Shared by every association handler. Rows are scanned page by page until enough
+  // match minScore, the provider runs out, or the extra-page bound is reached.
+  private async fetchAssociations(
+    query: string,
+    variables: Record<string, string>,
+    requestedSize: number,
+    minScore: number,
+    select: (data: any) => { entity: any; associations: any }
+  ) {
+    const pageSize = 100;
+    const maxPages = Math.ceil(requestedSize / pageSize) + MAX_EXTRA_PAGES;
+    let scannedRows: any[] = [];
+    let pageIndex = 0;
+    let hasMore = true;
+    let totalCount = 0;
+    let matched = 0;
+    let firstEntity: any;
+
+    while (hasMore) {
+      const response = await this.graphqlClient.post('', {
+        query,
+        variables: { ...variables, size: pageSize, offset: pageIndex }
+      });
+
+      const { entity, associations } = select(response.data.data);
+      if (!Array.isArray(associations?.rows) || !Number.isInteger(associations.count) ||
+          associations.count < 0 || (!associations.rows.length && associations.count > scannedRows.length)) {
+        throw new Error('Missing or incomplete Open Targets associations');
+      }
+      const rows = associations.rows;
+
+      if (pageIndex === 0) {
+        totalCount = associations.count;
+        firstEntity = entity;
+      }
+
+      scannedRows = scannedRows.concat(rows);
+      pageIndex += 1;
+
+      matched += rows.filter((row: any) => !minScore || row.score >= minScore).length;
+      hasMore = pageIndex < maxPages && rows.length === pageSize &&
+        scannedRows.length < totalCount && matched < requestedSize;
+    }
+
+    const filteredRows = minScore > 0
+      ? scannedRows.filter((row: any) => row.score >= minScore)
+      : scannedRows;
+    const limitedRows = filteredRows.slice(0, requestedSize);
+
+    return {
+      entity: firstEntity,
+      rows: limitedRows,
+      pagination: {
+        requested: requestedSize,
+        returned: limitedRows.length,
+        total: totalCount,
+        scanned: scannedRows.length,
+        partial: scannedRows.length < totalCount,
+        filtered: filteredRows.length
+      }
+    };
+  }
+
   private async handleGetTargetDiseaseAssociations(args: any) {
     if (!isValidAssociationArgs(args)) {
       return {
@@ -369,55 +435,10 @@ class OpenTargetsServer {
           }
         }`;
 
-        // Fetch all results with pagination
-        let allRows: any[] = [];
-        let pageIndex = 0;
-        const pageSize = 100;
-        let hasMore = true;
-        let totalCount = 0;
-        let matched = 0;
-        let targetId: string | undefined;
-        let targetSymbol: string | undefined;
-
-        while (hasMore) {
-          const response = await this.graphqlClient.post('', {
-            query,
-            variables: {
-              ensemblId: args.targetId,
-              size: pageSize,
-              offset: pageIndex
-            }
-          });
-
-          const targetData = response.data.data?.target;
-          const associations = targetData?.associatedDiseases;
-          if (!Array.isArray(associations?.rows) || !Number.isInteger(associations.count) ||
-              associations.count < 0 || (!associations.rows.length && associations.count > allRows.length)) {
-            throw new Error('Missing or incomplete Open Targets associations');
-          }
-          const rows = associations.rows;
-
-          if (pageIndex === 0) {
-            totalCount = associations?.count || 0;
-            targetId = targetData?.id;
-            targetSymbol = targetData?.approvedSymbol;
-          }
-
-          allRows = allRows.concat(rows);
-          pageIndex += 1;
-
-          matched += rows.filter((row: any) => !minScore || row.score >= minScore).length;
-          hasMore = pageIndex < Math.ceil(requestedSize / pageSize) + MAX_EXTRA_PAGES && rows.length === pageSize &&
-            allRows.length < totalCount && matched < requestedSize;
-        }
-
-        // Filter by minScore if provided
-        const filteredRows = minScore > 0
-          ? allRows.filter((row: any) => row.score >= minScore)
-          : allRows;
-
-        // Limit to requested size
-        const limitedRows = filteredRows.slice(0, requestedSize);
+        const { entity, rows, pagination } = await this.fetchAssociations(
+          query, { ensemblId: args.targetId }, requestedSize, minScore,
+          data => ({ entity: data?.target, associations: data?.target?.associatedDiseases })
+        );
 
         return {
           content: [
@@ -426,22 +447,15 @@ class OpenTargetsServer {
               text: JSON.stringify({
                 data: {
                   target: {
-                    id: targetId,
-                    approvedSymbol: targetSymbol,
+                    id: entity?.id,
+                    approvedSymbol: entity?.approvedSymbol,
                     associatedDiseases: {
-                      count: totalCount,
-                      rows: limitedRows
+                      count: pagination.total,
+                      rows
                     }
                   }
                 },
-                pagination: {
-                  requested: requestedSize,
-                  returned: limitedRows.length,
-                  total: totalCount,
-                  scanned: allRows.length,
-                  partial: allRows.length < totalCount,
-                  filtered: filteredRows.length
-                }
+                pagination
               }, null, 2),
             },
           ],
@@ -468,55 +482,10 @@ class OpenTargetsServer {
           }
         }`;
 
-        // Fetch all results with pagination
-        let allRows: any[] = [];
-        let pageIndex = 0;
-        const pageSize = 100;
-        let hasMore = true;
-        let totalCount = 0;
-        let matched = 0;
-        let diseaseId: string | undefined;
-        let diseaseName: string | undefined;
-
-        while (hasMore) {
-          const response = await this.graphqlClient.post('', {
-            query,
-            variables: {
-              efoId: args.diseaseId,
-              size: pageSize,
-              offset: pageIndex
-            }
-          });
-
-          const diseaseData = response.data.data?.disease;
-          const associations = diseaseData?.associatedTargets;
-          if (!Array.isArray(associations?.rows) || !Number.isInteger(associations.count) ||
-              associations.count < 0 || (!associations.rows.length && associations.count > allRows.length)) {
-            throw new Error('Missing or incomplete Open Targets associations');
-          }
-          const rows = associations.rows;
-
-          if (pageIndex === 0) {
-            totalCount = associations?.count || 0;
-            diseaseId = diseaseData?.id;
-            diseaseName = diseaseData?.name;
-          }
-
-          allRows = allRows.concat(rows);
-          pageIndex += 1;
-
-          matched += rows.filter((row: any) => !minScore || row.score >= minScore).length;
-          hasMore = pageIndex < Math.ceil(requestedSize / pageSize) + MAX_EXTRA_PAGES && rows.length === pageSize &&
-            allRows.length < totalCount && matched < requestedSize;
-        }
-
-        // Filter by minScore if provided
-        const filteredRows = minScore > 0
-          ? allRows.filter((row: any) => row.score >= minScore)
-          : allRows;
-
-        // Limit to requested size
-        const limitedRows = filteredRows.slice(0, requestedSize);
+        const { entity, rows, pagination } = await this.fetchAssociations(
+          query, { efoId: args.diseaseId }, requestedSize, minScore,
+          data => ({ entity: data?.disease, associations: data?.disease?.associatedTargets })
+        );
 
         return {
           content: [
@@ -525,22 +494,15 @@ class OpenTargetsServer {
               text: JSON.stringify({
                 data: {
                   disease: {
-                    id: diseaseId,
-                    name: diseaseName,
+                    id: entity?.id,
+                    name: entity?.name,
                     associatedTargets: {
-                      count: totalCount,
-                      rows: limitedRows
+                      count: pagination.total,
+                      rows
                     }
                   }
                 },
-                pagination: {
-                  requested: requestedSize,
-                  returned: limitedRows.length,
-                  total: totalCount,
-                  scanned: allRows.length,
-                  partial: allRows.length < totalCount,
-                  filtered: filteredRows.length
-                }
+                pagination
               }, null, 2),
             },
           ],
@@ -601,74 +563,23 @@ class OpenTargetsServer {
         }
       }`;
 
-      // Fetch all results with pagination
-      let allRows: any[] = [];
-      let pageIndex = 0;
-      const pageSize = 100; // Fetch in batches of 100
-      let hasMore = true;
-      let totalCount = 0;
-      let matched = 0;
-      let diseaseName: string | undefined;
-
-      while (hasMore) {
-        const response = await this.graphqlClient.post('', {
-          query,
-          variables: {
-            efoId: diseaseId,
-            size: pageSize,
-            offset: pageIndex
-          }
-        });
-
-        const diseaseData = response.data.data?.disease;
-        const associations = diseaseData?.associatedTargets;
-        if (!Array.isArray(associations?.rows) || !Number.isInteger(associations.count) ||
-            associations.count < 0 || (!associations.rows.length && associations.count > allRows.length)) {
-          throw new Error('Missing or incomplete Open Targets associations');
-        }
-        const rows = associations.rows;
-
-        if (pageIndex === 0) {
-          totalCount = associations?.count || 0;
-          diseaseName = diseaseData?.name;
-        }
-
-        allRows = allRows.concat(rows);
-        pageIndex += 1;
-
-        // Stop if we've fetched all available data or reached requested size
-        matched += rows.filter((row: any) => !minScore || row.score >= minScore).length;
-        hasMore = pageIndex < Math.ceil(requestedSize / pageSize) + MAX_EXTRA_PAGES && rows.length === pageSize &&
-          allRows.length < totalCount && matched < requestedSize;
-      }
-
-      // Filter by minScore if provided
-      const filteredRows = minScore > 0
-        ? allRows.filter((row: any) => row.score >= minScore)
-        : allRows;
-
-      // Limit to requested size
-      const limitedRows = filteredRows.slice(0, requestedSize);
+      const { entity, rows, pagination } = await this.fetchAssociations(
+        query, { efoId: diseaseId }, requestedSize, minScore,
+        data => ({ entity: data?.disease, associations: data?.disease?.associatedTargets })
+      );
 
       const summary = {
         diseaseId,
-        diseaseName: diseaseName || 'Unknown',
-        totalTargets: totalCount,
-        returnedTargets: limitedRows.length,
-        targets: limitedRows.map((assoc: any) => ({
+        diseaseName: entity?.name || 'Unknown',
+        totalTargets: pagination.total,
+        returnedTargets: pagination.returned,
+        targets: rows.map((assoc: any) => ({
           targetId: assoc.target.id,
           targetSymbol: assoc.target.approvedSymbol,
           targetName: assoc.target.approvedName,
           associationScore: assoc.score,
         })),
-        pagination: {
-          requested: requestedSize,
-          returned: limitedRows.length,
-          total: totalCount,
-          scanned: allRows.length,
-          partial: allRows.length < totalCount,
-          filtered: filteredRows.length
-        }
+        pagination
       };
 
       return {
