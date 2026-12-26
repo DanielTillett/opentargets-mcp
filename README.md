@@ -1,21 +1,67 @@
-# Unofficial Open Targets MCP Server
+# Unofficial Open Targets MCP server
 
-Model Context Protocol server for accessing Open Targets platform data for gene-drug-disease associations research.
+Search for targets and diseases, then inspect the associations that Open Targets reports.
 
-## Usage
+Use the returned target or disease ID for a detail request. A search term and a record ID are different inputs.
+
+## Connect a client
+
+Use Node.js 26 or later. Run these commands in the repository directory.
+
+```sh
+npm ci
+npm run build
+```
+
+Replace `/absolute/path/to` with the directory that contains your checkout. Add this entry to your client’s Model Context Protocol (MCP) configuration. The client starts the server over standard input and output.
 
 ```json
 {
   "mcpServers": {
-    "opentargets-server": {
+    "opentargets": {
       "command": "node",
-      "args": ["/path/to/opentargets-mcp-server/build/index.js"]
+      "args": [
+        "/absolute/path/to/opentargets-mcp/build/index.js"
+      ]
     }
   }
 }
 ```
 
-## Tool: `opentargets_info`
+## Try a request
+
+Select `opentargets_info` in your MCP client. Pass this JSON as the tool arguments.
+
+```json
+{
+  "method": "search_targets",
+  "query": "HBB",
+  "size": 1
+}
+```
+
+## Use with BioClaw
+
+Set `OPENTARGETS_MCP_SERVER_PATH` in BioClaw’s `.env` to the absolute path of this checkout. Run `npm run test:drug-regulatory` from BioClaw to check the [whole suite](https://github.com/DanielTillett/bioclaw/blob/main/docs/servers.md). Prepare the other servers in the suite first.
+
+## Operation reference
+
+The server exposes 1 tool and 6 operations.
+
+### `opentargets_info`
+
+Pass one of these values in `method`. Use `tools/list` to check the input schema. Each row shows the other fields in one example request. A dash means the example used only `method`.
+
+| Method | Example fields |
+| --- | --- |
+| `search_targets` | `query`, `size` |
+| `search_diseases` | `query`, `size` |
+| `get_target_disease_associations` | `targetId`, `size` |
+| `get_disease_targets_summary` | `diseaseId`, `size` |
+| `get_target_details` | `id` |
+| `get_disease_details` | `id` |
+
+## Parameters for `opentargets_info`
 
 Single unified tool with 6 methods via the `method` parameter:
 
